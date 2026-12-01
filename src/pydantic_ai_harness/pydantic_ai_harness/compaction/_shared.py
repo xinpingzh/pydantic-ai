@@ -793,10 +793,10 @@ async def compact_if_smaller(
 ) -> list[ModelMessage] | None:
     """Run *compact*, and return `None` when its result is not estimated smaller than *messages*.
 
-    Automatic compaction runs to make the request smaller, so a result that isn't is rejected: the
-    receipts the attempt recorded are discarded with it, and a `compact_messages` span with
-    `compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
-    or the unchanged history, is returned, and its receipts reach the enclosing `compact_with_span`.
+    An unchanged history gives the caller no compaction to apply. A rewrite that is at least as
+    large as the input records its estimated size on a `compact_messages` span with
+    `compaction.skipped='not_smaller'`. Only a smaller rewrite publishes its receipts to the
+    enclosing `compact_with_span`.
 
     An exception in *skip_on* rejects the attempt the same way, recorded as
     `compaction.skipped='summary_failed'` with its `error.type`.
@@ -819,22 +819,23 @@ async def compact_if_smaller(
         return None
     finally:
         reset_receipt_scope(token)
-    if _history_changed(messages, compacted):
-        tokens_before = estimate_token_count(messages, tokenizer)
-        tokens_after = estimate_token_count(compacted, tokenizer)
-        if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-                span.set_attributes(
-                    {
-                        'compaction.strategy': strategy,
-                        'compaction.skipped': 'not_smaller',
-                        'compaction.messages_before': len(messages),
-                        'compaction.messages_after': len(compacted),
-                        'compaction.tokens_before': tokens_before,
-                        'compaction.tokens_after': tokens_after,
-                    }
-                )
-            return None
+    if not _history_changed(messages, compacted):
+        return None
+    tokens_before = estimate_token_count(messages, tokenizer)
+    tokens_after = estimate_token_count(compacted, tokenizer)
+    if tokens_after >= tokens_before:
+        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+            span.set_attributes(
+                {
+                    'compaction.strategy': strategy,
+                    'compaction.skipped': 'not_smaller',
+                    'compaction.messages_before': len(messages),
+                    'compaction.messages_after': len(compacted),
+                    'compaction.tokens_before': tokens_before,
+                    'compaction.tokens_after': tokens_after,
+                }
+            )
+        return None
     for receipt in receipts:
         record_receipt(receipt)
     return compacted
