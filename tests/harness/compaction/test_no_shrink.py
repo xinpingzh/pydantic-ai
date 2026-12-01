@@ -17,12 +17,13 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
@@ -284,6 +285,39 @@ class TestFallbackCompaction:
         assert [event['attributes']['compaction.receipt.strategy'] for event in compacted['events']] == [
             'SlidingWindowCompaction'
         ]
+
+    @pytest.mark.parametrize('threshold, expected_start', [(400, 3), (700, 0)])
+    async def test_retention_floor_passes_an_over_budget_request_to_the_window(
+        self, threshold: int, expected_start: int
+    ) -> None:
+        calls: list[str] = []
+        sent: list[list[ModelMessage]] = []
+        history: list[ModelMessage] = [
+            ModelRequest.user_text_prompt('Earlier question'),
+            ModelResponse(parts=[TextPart('Earlier reply')]),
+            ModelRequest.user_text_prompt('Look up the policy'),
+            ModelResponse(parts=[ToolCallPart('lookup', {}, 'lookup-1')]),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'Policy 17', 'lookup-1')]),
+            ModelResponse(
+                parts=[TextPart('Policy 17 applies.')], usage=RequestUsage(input_tokens=329, output_tokens=228)
+            ),
+        ]
+        chain = FallbackCompaction[None](
+            max_tokens=threshold,
+            fallback_chain=[
+                SummarizingCompaction(model=_summarizer('Short.', calls), keep_tokens=300),
+                SlidingWindowCompaction(keep_messages=3, preserve_first_user_message=False),
+            ],
+        )
+
+        # Provider usage includes the prompt overhead. The keep floor applies only to message content.
+        await _agent(chain, sent).run('Next?', message_history=history)
+
+        assert calls == []
+        # The window moves its cut back across the tool return to keep the matching call.
+        assert sent[0][:-1] == history[expected_start:]
+        assert await compact_now(chain, history, model=_summarizer('Unexpected.', calls)) == history
+        assert calls == []
 
     async def test_a_summary_that_shrinks_the_history_is_kept(self, capfire: CaptureLogfire) -> None:
         calls: list[str] = []
